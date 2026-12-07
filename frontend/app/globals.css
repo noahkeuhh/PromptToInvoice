@@ -77,44 +77,41 @@
 @media print {
   @page {
     size: A4;
-    margin: -1.6cm 15px;
+    margin: 12mm;
   }
 
   html,
   body {
-    margin: 0;
-    padding: 0;
+    margin: 0 !important;
+    padding: 0 !important;
     background: white !important;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
-    font-size: 12pt;
+    font-size: 11pt;
   }
 
-  body * {
-    visibility: hidden;
+  aside,
+  header,
+  nav,
+  .no-print {
+    display: none !important;
   }
 
-  #print-area,
-  #print-area * {
-    visibility: visible;
+  main {
+    padding: 0 !important;
+    margin: 0 !important;
   }
 
   #print-area {
-    position: relative;
-    left: 0;
-    top: 0;
+    position: static !important;
     width: 100% !important;
     max-width: 100% !important;
     margin: 0 !important;
     padding: 0 !important;
-    background: white;
+    background: white !important;
     box-shadow: none !important;
     border: none !important;
     box-sizing: border-box;
-  }
-
-  .no-print {
-    display: none !important;
   }
 
   .print-preview-container {

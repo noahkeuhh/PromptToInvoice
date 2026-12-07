@@ -45,6 +45,7 @@ const UploadIcon = ({ className = "w-5 h-5" }) => (
 function resolveImageUrl(url) {
   if (!url) return null;
   const s = String(url).trim();
+  if (!s || s === "null" || s === "undefined") return null;
 
   if (s.startsWith("blob:") || s.startsWith("data:")) return s;
 
@@ -64,11 +65,14 @@ function resolveImageUrl(url) {
   return `${API_BASE.replace(/\/+$/, "")}/${s.replace(/^\/+/, "")}`;
 }
 
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+
 const BusinessProfile = () => {
   const { getToken, isSignedIn, isLoaded } = useAuth();
 
   const [meta, setMeta] = useState(DEFAULT_META);
   const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState(null); // { type: "success" | "error", text: string }
 
   const [files, setFiles] = useState({
     logo: null,
@@ -156,19 +160,36 @@ const BusinessProfile = () => {
 
   function handleLocalFilePick(kind, file) {
     if (!file) return;
+    setFeedback(null);
+
+    if (!file.type || !file.type.startsWith("image/")) {
+      setFeedback({
+        type: "error",
+        text: "Please select a valid image file (PNG, JPG, WEBP, SVG).",
+      });
+      return;
+    }
+
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setFeedback({
+        type: "error",
+        text: "Image file is too large. Maximum size is 5MB.",
+      });
+      return;
+    }
+
+    if (previews[kind]?.startsWith("blob:")) {
+      URL.revokeObjectURL(previews[kind]);
+    }
 
     const objUrl = URL.createObjectURL(file);
 
     setFiles((prev) => ({ ...prev, [kind]: file }));
     setPreviews((prev) => ({ ...prev, [kind]: objUrl }));
-
-    updateMeta(
-      kind === "logo" ? "logoUrl" : kind === "stamp" ? "stampUrl" : "signatureUrl",
-      objUrl
-    );
   }
 
   function removeLocalFile(kind) {
+    setFeedback(null);
     if (previews[kind]?.startsWith("blob:")) {
       URL.revokeObjectURL(previews[kind]);
     }
@@ -184,26 +205,51 @@ const BusinessProfile = () => {
 
   async function handleSave(e) {
     e?.preventDefault();
+    if (saving) return;
     setSaving(true);
+    setFeedback(null);
 
     try {
       const token = await getAuthToken();
       if (!token) {
-        alert("Login required");
+        setFeedback({ type: "error", text: "Please sign in to save your profile." });
         return;
       }
 
       const fd = new FormData();
+      fd.append("businessName", meta.businessName || "");
+      fd.append("email", meta.email || "");
+      fd.append("address", meta.address || "");
+      fd.append("phone", meta.phone || "");
+      fd.append("taxId", meta.taxId || "");
+      fd.append("signatureOwnerName", meta.signatureOwnerName || "");
+      fd.append("signatureOwnerTitle", meta.signatureOwnerTitle || "");
+      fd.append(
+        "defaultTaxPercent",
+        String(
+          meta.defaultTaxPercent === "" || meta.defaultTaxPercent === null || meta.defaultTaxPercent === undefined
+            ? 0
+            : Number(meta.defaultTaxPercent) || 0
+        )
+      );
+      fd.append("notes", meta.notes || "");
 
-      Object.entries(meta).forEach(([key, value]) => {
-        if (value !== null && value !== undefined) {
-          fd.append(key, value);
+      const assetMapping = [
+        { kind: "logo", urlKey: "logoUrl" },
+        { kind: "stamp", urlKey: "stampUrl" },
+        { kind: "signature", urlKey: "signatureUrl" },
+      ];
+
+      assetMapping.forEach(({ kind, urlKey }) => {
+        if (files[kind]) {
+          fd.append(kind, files[kind]);
+        } else if (!meta[urlKey]) {
+          // Explicit empty string clears removed assets on the backend
+          fd.append(urlKey, "");
+        } else {
+          fd.append(urlKey, meta[urlKey]);
         }
       });
-
-      if (files.logo) fd.append("logo", files.logo);
-      if (files.stamp) fd.append("stamp", files.stamp);
-      if (files.signature) fd.append("signature", files.signature);
 
       const url = meta.profileId
         ? `${API_BASE}/api/businessProfile/${meta.profileId}`
@@ -219,13 +265,26 @@ const BusinessProfile = () => {
         body: fd,
       });
 
-      if (!res.ok) {
-        const text = await res.text().catch(() => "");
-        throw new Error(text || "Save failed");
+      const text = await res.text().catch(() => "");
+      let json = null;
+      try {
+        json = text ? JSON.parse(text) : null;
+      } catch {
+        json = null;
       }
 
-      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(json?.message || text || `Save failed (${res.status})`);
+      }
+
       const saved = json?.data;
+
+      Object.values(previews).forEach((src) => {
+        if (src?.startsWith("blob:")) {
+          URL.revokeObjectURL(src);
+        }
+      });
+      setFiles({ logo: null, stamp: null, signature: null });
 
       if (saved) {
         const updatedMeta = {
@@ -234,12 +293,12 @@ const BusinessProfile = () => {
           address: saved.address ?? meta.address,
           phone: saved.phone ?? meta.phone,
           taxId: saved.taxId ?? saved.gst ?? meta.taxId, // Support legacy GST field
-          logoUrl: saved.logoUrl ?? meta.logoUrl,
-          stampUrl: saved.stampUrl ?? meta.stampUrl,
-          signatureUrl: saved.signatureUrl ?? meta.signatureUrl,
+          logoUrl: saved.logoUrl ?? null,
+          stampUrl: saved.stampUrl ?? null,
+          signatureUrl: saved.signatureUrl ?? null,
           signatureOwnerName: saved.signatureOwnerName ?? meta.signatureOwnerName,
           signatureOwnerTitle: saved.signatureOwnerTitle ?? meta.signatureOwnerTitle,
-          defaultTaxPercent: saved.defaultTaxPercent ?? meta.defaultTaxPercent,
+          defaultTaxPercent: saved.defaultTaxPercent ?? 0,
           notes: saved.notes ?? meta.notes,
           profileId: saved._id ?? meta.profileId,
         };
@@ -252,10 +311,19 @@ const BusinessProfile = () => {
         });
       }
 
-      alert("Saved successfully");
+      try {
+        localStorage.removeItem("business_profile");
+      } catch {
+        /* ignore storage errors */
+      }
+
+      setFeedback({ type: "success", text: "Business profile saved successfully." });
     } catch (err) {
       console.error("handleSave error:", err);
-      alert(err?.message || "Error saving profile");
+      setFeedback({
+        type: "error",
+        text: err?.message || "Error saving profile.",
+      });
     } finally {
       setSaving(false);
     }
@@ -293,6 +361,19 @@ const BusinessProfile = () => {
           >
             You are not signed in. Please sign in to load and save your business
             profile.
+          </div>
+        )}
+
+        {feedback && (
+          <div
+            role={feedback.type === "error" ? "alert" : "status"}
+            className={`mt-4 rounded-xl border px-4 py-3 text-sm font-medium ${
+              feedback.type === "error"
+                ? "border-red-200 bg-red-50 text-red-800"
+                : "border-emerald-200 bg-emerald-50 text-emerald-800"
+            }`}
+          >
+            {feedback.text}
           </div>
         )}
       </div>
@@ -390,6 +471,7 @@ const BusinessProfile = () => {
                     <div className={businessProfileStyles.imagePreviewContainer}>
                       <div className={businessProfileStyles.logoPreview}>
                         <img
+                          key={previews.logo}
                           src={previews.logo}
                           alt="logo preview"
                           className="object-contain w-full h-full"
@@ -410,9 +492,10 @@ const BusinessProfile = () => {
                           <input
                             type="file"
                             accept="image/*"
-                            onChange={(e) =>
-                              handleLocalFilePick("logo", e.target.files?.[0])
-                            }
+                            onChange={(e) => {
+                              handleLocalFilePick("logo", e.target.files?.[0]);
+                              e.target.value = "";
+                            }}
                             className="hidden"
                           />
                         </label>
@@ -445,9 +528,10 @@ const BusinessProfile = () => {
                         <input
                           type="file"
                           accept="image/*"
-                          onChange={(e) =>
-                            handleLocalFilePick("logo", e.target.files?.[0])
-                          }
+                          onChange={(e) => {
+                            handleLocalFilePick("logo", e.target.files?.[0]);
+                            e.target.value = "";
+                          }}
                           className="hidden"
                         />
                       </div>
@@ -475,10 +559,14 @@ const BusinessProfile = () => {
                       max="100"
                       step="0.1"
                       className={businessProfileStyles.taxInput}
-                      value={meta.defaultTaxPercent}
-                      onChange={(e) =>
-                        updateMeta("defaultTaxPercent", Number(e.target.value || 0))
-                      }
+                      value={meta.defaultTaxPercent ?? ""}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        updateMeta(
+                          "defaultTaxPercent",
+                          raw === "" ? "" : Number(raw)
+                        );
+                      }}
                     />
                     <span className={customStyles.taxPercentage}>%</span>
                   </div>
@@ -524,6 +612,7 @@ const BusinessProfile = () => {
                   <div className={businessProfileStyles.imagePreviewContainer}>
                     <div className={businessProfileStyles.stampPreview}>
                       <img
+                        key={previews.stamp}
                         src={previews.stamp}
                         alt="stamp preview"
                         className="object-contain w-full h-full"
@@ -543,9 +632,10 @@ const BusinessProfile = () => {
                         <input
                           type="file"
                           accept="image/*"
-                          onChange={(e) =>
-                            handleLocalFilePick("stamp", e.target.files?.[0])
-                          }
+                          onChange={(e) => {
+                            handleLocalFilePick("stamp", e.target.files?.[0]);
+                            e.target.value = "";
+                          }}
                           className="hidden"
                         />
                       </label>
@@ -578,9 +668,10 @@ const BusinessProfile = () => {
                       <input
                         type="file"
                         accept="image/*"
-                        onChange={(e) =>
-                          handleLocalFilePick("stamp", e.target.files?.[0])
-                        }
+                        onChange={(e) => {
+                          handleLocalFilePick("stamp", e.target.files?.[0]);
+                          e.target.value = "";
+                        }}
                         className="hidden"
                       />
                     </div>
@@ -599,6 +690,7 @@ const BusinessProfile = () => {
                   <div className={businessProfileStyles.imagePreviewContainer}>
                     <div className={businessProfileStyles.signaturePreview}>
                       <img
+                        key={previews.signature}
                         src={previews.signature}
                         alt="signature preview"
                         className="object-contain w-full h-full"
@@ -618,9 +710,10 @@ const BusinessProfile = () => {
                         <input
                           type="file"
                           accept="image/*"
-                          onChange={(e) =>
-                            handleLocalFilePick("signature", e.target.files?.[0])
-                          }
+                          onChange={(e) => {
+                            handleLocalFilePick("signature", e.target.files?.[0]);
+                            e.target.value = "";
+                          }}
                           className="hidden"
                         />
                       </label>
@@ -662,9 +755,10 @@ const BusinessProfile = () => {
                       <input
                         type="file"
                         accept="image/*"
-                        onChange={(e) =>
-                          handleLocalFilePick("signature", e.target.files?.[0])
-                        }
+                        onChange={(e) => {
+                          handleLocalFilePick("signature", e.target.files?.[0]);
+                          e.target.value = "";
+                        }}
                         className="hidden"
                       />
                     </div>
@@ -710,7 +804,6 @@ const BusinessProfile = () => {
             <div className={businessProfileStyles.actionButtonGroup}>
               <button
                 type="submit"
-                onClick={handleSave}
                 disabled={saving}
                 className={businessProfileStyles.saveButton}
               >

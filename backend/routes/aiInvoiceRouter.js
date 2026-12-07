@@ -1,10 +1,13 @@
 import express from "express";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
+import { requireAuth } from "../middleware/requireAuth.js";
 
 dotenv.config();
 
 const aiInvoiceRouter = express.Router();
+
+aiInvoiceRouter.use(requireAuth);
 
 const API_KEY = process.env.GEMINI_API_KEY;
 
@@ -23,13 +26,15 @@ const MODEL_CANDIDATES = [
 
 function buildInvoicePrompt(promptText) {
   const invoiceTemplate = {
-    invoiceNumber: `INV-${Math.floor(Math.random() * 9000) + 1000}`,
+    invoiceNumber: "",
     issueDate: new Date().toISOString().slice(0, 10),
     dueDate: "",
+    currency: "USD",
     fromBusinessName: "",
     fromEmail: "",
     fromAddress: "",
     fromPhone: "",
+    fromTaxId: "",
     client: {
       name: "",
       email: "",
@@ -44,7 +49,7 @@ function buildInvoicePrompt(promptText) {
         unitPrice: 0,
       },
     ],
-    taxPercent: 0,
+    taxPercent: null,
     notes: "",
   };
 
@@ -58,8 +63,12 @@ Task:
 - Do not return code fences.
 - Do not return explanations.
 - The JSON must include all fields from the schema below, even if empty.
-- Dates must be in YYYY-MM-DD format.
-- qty, unitPrice, and taxPercent must be numbers.
+- Leave invoiceNumber as "" unless the user explicitly specifies an invoice number.
+- currency must be "EUR" if euros (€/EUR) are mentioned, otherwise "USD".
+- Dates must be in YYYY-MM-DD format (or "" for dueDate if unspecified).
+- qty and unitPrice must be numbers.
+- Set taxPercent to a number only if the user explicitly mentions a tax/VAT/sales-tax percentage; otherwise set taxPercent to null.
+- Always include at least one line item in items with a clear non-empty description when billable work is described.
 
 Schema:
 ${JSON.stringify(invoiceTemplate, null, 2)}
@@ -182,6 +191,80 @@ function extractJsonObject(text) {
   return text.slice(firstBrace, lastBrace + 1);
 }
 
+function normalizeAiInvoiceData(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const today = new Date().toISOString().slice(0, 10);
+  const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
+
+  const rawItems = Array.isArray(src.items) ? src.items : [];
+  const items = rawItems
+    .map((item, idx) => ({
+      id: item?.id ? String(item.id) : String(idx + 1),
+      description:
+        typeof item?.description === "string" ? item.description.trim() : "",
+      qty: Number(item?.qty ?? 1),
+      unitPrice: Number(item?.unitPrice ?? 0),
+    }))
+    .filter((item) => item.description.length > 0)
+    .map((item) => ({
+      ...item,
+      qty: Number.isFinite(item.qty) && item.qty > 0 ? item.qty : 1,
+      unitPrice:
+        Number.isFinite(item.unitPrice) && item.unitPrice >= 0
+          ? item.unitPrice
+          : 0,
+    }));
+
+  const rawClient =
+    src.client && typeof src.client === "object"
+      ? src.client
+      : typeof src.client === "string"
+        ? { name: src.client }
+        : {};
+
+  const currencyRaw = String(src.currency || "USD").trim().toUpperCase();
+  const currency = currencyRaw === "EUR" ? "EUR" : "USD";
+
+  let taxPercent = null;
+  if (src.taxPercent !== null && src.taxPercent !== undefined && src.taxPercent !== "") {
+    const parsedTax = Number(src.taxPercent);
+    if (Number.isFinite(parsedTax) && parsedTax >= 0 && parsedTax <= 100) {
+      taxPercent = parsedTax;
+    }
+  }
+
+  return {
+    invoiceNumber:
+      typeof src.invoiceNumber === "string" ? src.invoiceNumber.trim() : "",
+    issueDate:
+      typeof src.issueDate === "string" && isoDateRe.test(src.issueDate.trim())
+        ? src.issueDate.trim()
+        : today,
+    dueDate:
+      typeof src.dueDate === "string" && isoDateRe.test(src.dueDate.trim())
+        ? src.dueDate.trim()
+        : "",
+    currency,
+    fromBusinessName:
+      typeof src.fromBusinessName === "string" ? src.fromBusinessName.trim() : "",
+    fromEmail: typeof src.fromEmail === "string" ? src.fromEmail.trim() : "",
+    fromAddress:
+      typeof src.fromAddress === "string" ? src.fromAddress.trim() : "",
+    fromPhone: typeof src.fromPhone === "string" ? src.fromPhone.trim() : "",
+    fromTaxId: typeof src.fromTaxId === "string" ? src.fromTaxId.trim() : "",
+    client: {
+      name: typeof rawClient.name === "string" ? rawClient.name.trim() : "",
+      email: typeof rawClient.email === "string" ? rawClient.email.trim() : "",
+      address:
+        typeof rawClient.address === "string" ? rawClient.address.trim() : "",
+      phone: typeof rawClient.phone === "string" ? rawClient.phone.trim() : "",
+    },
+    items,
+    taxPercent,
+    notes: typeof src.notes === "string" ? src.notes.trim() : "",
+  };
+}
+
 aiInvoiceRouter.post("/generate", async (req, res) => {
   try {
     if (!API_KEY) {
@@ -244,10 +327,11 @@ aiInvoiceRouter.post("/generate", async (req, res) => {
 
     if (!lastText) {
       const classified = classifyGeminiError(lastError);
+      const status = classified.type === "QUOTA_EXCEEDED" ? 429 : 502;
 
-      return res.status(502).json({
+      return res.status(status).json({
         success: false,
-        message: "AI generation failed.",
+        message: classified.message || "AI generation failed.",
         errorType: classified.type,
         detail: classified.message,
       });
@@ -264,9 +348,9 @@ aiInvoiceRouter.post("/generate", async (req, res) => {
       });
     }
 
-    let data;
+    let parsed;
     try {
-      data = JSON.parse(jsonText);
+      parsed = JSON.parse(jsonText);
     } catch (parseErr) {
       console.error("Failed to parse JSON from AI response:", parseErr);
 
@@ -275,6 +359,16 @@ aiInvoiceRouter.post("/generate", async (req, res) => {
         message: "AI returned invalid JSON.",
         model: usedModel,
         raw: lastText,
+      });
+    }
+
+    const data = normalizeAiInvoiceData(parsed);
+    if (!data.items.length) {
+      return res.status(422).json({
+        success: false,
+        message:
+          "Could not extract any invoice line items from your prompt. Please describe at least one service or item with a price.",
+        model: usedModel,
       });
     }
 

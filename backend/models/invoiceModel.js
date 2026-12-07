@@ -81,9 +81,12 @@ const invoiceSchema = new mongoose.Schema({
     subtotal: { type: Number, default: 0 },
     tax: { type: Number, default: 0 },
     total: { type: Number, default: 0 },
+    notes: { type: String, default: "" },
 },{
     timestamps:true
 });
+
+invoiceSchema.index({ owner: 1, invoiceNumber: 1 }, { unique: true });
 
 const Invoice = mongoose.models.Invoice || mongoose.model("Invoice", invoiceSchema);
 export default Invoice;

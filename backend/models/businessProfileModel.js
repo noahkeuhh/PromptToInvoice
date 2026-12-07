@@ -14,15 +14,16 @@ const businessProfileSchema = new mongoose.Schema({
 
 
     // for images
-    logoUrl:{type: String, required: false, default: "null"},
-    stampUrl:{type: String, required: false, default: "null"},
-    signatureUrl: {type: String, required: false, default:null},
+    logoUrl:{type: String, required: false, default: null},
+    stampUrl:{type: String, required: false, default: null},
+    signatureUrl: {type: String, required: false, default: null},
 
 
     signatureOwnerName: {type: String, required: false, default:""},
     signatureOwnerTitle:{ type: String, required: false, default:""},
 
     defaultTaxPercent: {type: Number , required:false, default: 0}, // US sales tax varies by state
+    notes: {type: String, required: false, default: ""},
 
 },{
     timestamps:true

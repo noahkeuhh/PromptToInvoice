@@ -18,9 +18,17 @@ export function getNavState(id) {
   try {
     const raw = sessionStorage.getItem(`${PREFIX}${id}`);
     if (!raw) return null;
-    sessionStorage.removeItem(`${PREFIX}${id}`);
     return JSON.parse(raw);
   } catch {
     return null;
+  }
+}
+
+export function clearNavState(id) {
+  if (!id) return;
+  try {
+    sessionStorage.removeItem(`${PREFIX}${id}`);
+  } catch {
+    /* ignore storage errors */
   }
 }

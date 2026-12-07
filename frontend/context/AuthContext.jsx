@@ -31,6 +31,15 @@ function writeStoredToken(token) {
   }
 }
 
+function clearUserCaches() {
+  try {
+    localStorage.removeItem("business_profile");
+    localStorage.removeItem("invoices_v1");
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
 export function AuthProvider({ children }) {
   // Start null on both server and client render to avoid a hydration
   // mismatch (localStorage isn't available during server rendering); the
@@ -136,6 +145,7 @@ export function AuthProvider({ children }) {
     setToken(null);
     setUser(null);
     writeStoredToken(null);
+    clearUserCaches();
   }, []);
 
   // Clerk-compatible: accepts (and ignores) an options arg, returns a promise.

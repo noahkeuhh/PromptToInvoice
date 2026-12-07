@@ -1,8 +1,26 @@
 import mongoose from "mongoose";
 import Invoice from "../models/invoiceModel.js";
+import BusinessProfile from "../models/businessProfileModel.js";
 import path from "path";
 
 const API_BASE = "http://localhost:4000";
+
+function parseTaxPercent(val, fallback = 0) {
+  if (val === undefined || val === null || val === "") return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(100, n));
+}
+
+function sanitizeImageValue(val) {
+  if (val === undefined) return undefined;
+  if (val === null) return null;
+  const s = String(val).trim();
+  if (!s || s === "null" || s === "undefined" || s.startsWith("blob:")) {
+    return null;
+  }
+  return s;
+}
 
 function computeTotals(items = [], taxPercent = 0) {
   const safe = Array.isArray(items) ? items.filter(Boolean) : [];
@@ -113,21 +131,58 @@ function normalizeClient(clientValue) {
   };
 }
 
-async function generateUniqueInvoiceNumber(attempts = 8) {
-  for (let i = 0; i < attempts; i++) {
-    const ts = Date.now().toString();
-    const suffix = Math.floor(Math.random() * 900000)
-      .toString()
-      .padStart(6, "0");
-    const candidate = `INV-${ts.slice(-6)}-${suffix}`;
+async function generateUniqueInvoiceNumber(userId) {
+  const year = new Date().getFullYear();
+  const prefix = `INV-${year}-`;
+  const existing = await Invoice.find(
+    { owner: userId, invoiceNumber: { $regex: `^INV-${year}-\\d+$` } },
+    { invoiceNumber: 1 }
+  ).lean();
 
-    const exists = await Invoice.exists({ invoiceNumber: candidate });
-    if (!exists) return candidate;
-
-    await new Promise((resolve) => setTimeout(resolve, 2));
+  let maxSeq = 0;
+  for (const row of existing) {
+    const suffix = String(row.invoiceNumber || "").slice(prefix.length);
+    const num = Number.parseInt(suffix, 10);
+    if (Number.isFinite(num) && num > maxSeq) {
+      maxSeq = num;
+    }
   }
 
-  return new mongoose.Types.ObjectId().toString();
+  for (let offset = 1; offset <= 50; offset++) {
+    const candidate = `${prefix}${String(maxSeq + offset).padStart(4, "0")}`;
+    const exists = await Invoice.exists({
+      owner: userId,
+      invoiceNumber: candidate,
+    });
+    if (!exists) return candidate;
+  }
+
+  const rand = Math.floor(1000 + Math.random() * 9000);
+  return `${prefix}${Date.now().toString().slice(-4)}${rand}`;
+}
+
+export async function getNextInvoiceNumber(req, res) {
+  try {
+    const userId = req.userId;
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
+
+    const invoiceNumber = await generateUniqueInvoiceNumber(userId);
+    return res.status(200).json({
+      success: true,
+      invoiceNumber,
+    });
+  } catch (err) {
+    console.error("getNextInvoiceNumber error:", err);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to generate next invoice number",
+    });
+  }
 }
 
 // CREATE
@@ -156,9 +211,16 @@ export async function createInvoice(req, res) {
       });
     }
 
-    const taxPercent = Number(
-      body.taxPercent ?? body.tax ?? body.defaultTaxPercent ?? 0
-    );
+    const rawTaxInput = body.taxPercent ?? body.tax ?? body.defaultTaxPercent;
+    let taxPercent;
+    if (rawTaxInput !== undefined && rawTaxInput !== null && rawTaxInput !== "") {
+      taxPercent = parseTaxPercent(rawTaxInput, 0);
+    } else {
+      const profile = await BusinessProfile.findOne({ owner: userId })
+        .select("defaultTaxPercent")
+        .lean();
+      taxPercent = parseTaxPercent(profile?.defaultTaxPercent, 0);
+    }
 
     const totals = computeTotals(items, taxPercent);
     const fileUrls = uploadedFilesToUrls(req);
@@ -170,19 +232,20 @@ export async function createInvoice(req, res) {
 
     if (invoiceNumberProvided) {
       const duplicate = await Invoice.exists({
+        owner: userId,
         invoiceNumber: invoiceNumberProvided,
       });
 
       if (duplicate) {
         return res.status(409).json({
           success: false,
-          message: "Invoice number already exists",
+          message: `Invoice number "${invoiceNumberProvided}" already exists`,
         });
       }
     }
 
     const invoiceNumber =
-      invoiceNumberProvided || (await generateUniqueInvoiceNumber());
+      invoiceNumberProvided || (await generateUniqueInvoiceNumber(userId));
 
     const doc = new Invoice({
       _id: new mongoose.Types.ObjectId(),
@@ -204,17 +267,20 @@ export async function createInvoice(req, res) {
       status: body.status ? String(body.status).toLowerCase() : "draft",
       taxPercent,
       logoDataUrl:
-        fileUrls.logoDataUrl || body.logoDataUrl || body.logo || null,
+        fileUrls.logoDataUrl ??
+        sanitizeImageValue(body.logoDataUrl ?? body.logo) ??
+        null,
       stampDataUrl:
-        fileUrls.stampDataUrl || body.stampDataUrl || body.stamp || null,
+        fileUrls.stampDataUrl ??
+        sanitizeImageValue(body.stampDataUrl ?? body.stamp) ??
+        null,
       signatureDataUrl:
-        fileUrls.signatureDataUrl ||
-        body.signatureDataUrl ||
-        body.signature ||
+        fileUrls.signatureDataUrl ??
+        sanitizeImageValue(body.signatureDataUrl ?? body.signature) ??
         null,
       signatureName: body.signatureName || "",
       signatureTitle: body.signatureTitle || "",
-      notes: body.notes || body.aiSource || "",
+      notes: typeof body.notes === "string" ? body.notes : body.aiSource || "",
     });
 
     let saved = null;
@@ -225,14 +291,15 @@ export async function createInvoice(req, res) {
         saved = await doc.save();
         break;
       } catch (err) {
-        if (
-          err &&
-          err.code === 11000 &&
-          err.keyPattern &&
-          err.keyPattern.invoiceNumber
-        ) {
+        if (err && err.code === 11000) {
+          if (invoiceNumberProvided) {
+            return res.status(409).json({
+              success: false,
+              message: `Invoice number "${invoiceNumberProvided}" already exists`,
+            });
+          }
           attempts++;
-          doc.invoiceNumber = await generateUniqueInvoiceNumber();
+          doc.invoiceNumber = await generateUniqueInvoiceNumber(userId);
           continue;
         }
         throw err;
@@ -316,20 +383,16 @@ export async function getInvoiceById(req, res) {
     const { id } = req.params;
 
     let inv;
-    if (isObjectIdString(id)) inv = await Invoice.findById(id);
-    else inv = await Invoice.findOne({ invoiceNumber: id });
+    if (isObjectIdString(id)) {
+      inv = await Invoice.findOne({ _id: id, owner: userId });
+    } else {
+      inv = await Invoice.findOne({ invoiceNumber: id, owner: userId });
+    }
 
     if (!inv) {
       return res.status(404).json({
         success: false,
         message: "Invoice not found",
-      });
-    }
-
-    if (inv.owner && String(inv.owner) !== String(userId)) {
-      return res.status(403).json({
-        success: false,
-        message: "Forbidden",
       });
     }
 
@@ -373,18 +436,27 @@ export async function updateInvoice(req, res) {
       });
     }
 
+    if (body.invoiceNumber !== undefined && !String(body.invoiceNumber).trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "Invoice number cannot be empty.",
+      });
+    }
+
     if (
       body.invoiceNumber &&
       String(body.invoiceNumber).trim() !== existing.invoiceNumber
     ) {
+      const candidateNum = String(body.invoiceNumber).trim();
       const conflict = await Invoice.findOne({
-        invoiceNumber: String(body.invoiceNumber).trim(),
+        owner: userId,
+        invoiceNumber: candidateNum,
       });
 
       if (conflict && String(conflict._id) !== String(existing._id)) {
         return res.status(409).json({
           success: false,
-          message: "Invoice number already exists",
+          message: `Invoice number "${candidateNum}" already exists`,
         });
       }
     }
@@ -405,12 +477,13 @@ export async function updateInvoice(req, res) {
       });
     }
 
-    const taxPercent = Number(
+    const taxPercent = parseTaxPercent(
       body.taxPercent ??
         body.tax ??
         body.defaultTaxPercent ??
         existing.taxPercent ??
-        0
+        0,
+      existing.taxPercent ?? 0
     );
 
     const totals = computeTotals(items, taxPercent);
@@ -442,29 +515,45 @@ export async function updateInvoice(req, res) {
       taxPercent,
       logoDataUrl:
         fileUrls.logoDataUrl ??
-        body.logoDataUrl ??
-        body.logo ??
-        existing.logoDataUrl,
+        (body.logoDataUrl !== undefined || body.logo !== undefined
+          ? sanitizeImageValue(body.logoDataUrl ?? body.logo)
+          : existing.logoDataUrl),
       stampDataUrl:
         fileUrls.stampDataUrl ??
-        body.stampDataUrl ??
-        body.stamp ??
-        existing.stampDataUrl,
+        (body.stampDataUrl !== undefined || body.stamp !== undefined
+          ? sanitizeImageValue(body.stampDataUrl ?? body.stamp)
+          : existing.stampDataUrl),
       signatureDataUrl:
         fileUrls.signatureDataUrl ??
-        body.signatureDataUrl ??
-        body.signature ??
-        existing.signatureDataUrl,
+        (body.signatureDataUrl !== undefined || body.signature !== undefined
+          ? sanitizeImageValue(body.signatureDataUrl ?? body.signature)
+          : existing.signatureDataUrl),
       signatureName: body.signatureName ?? existing.signatureName,
       signatureTitle: body.signatureTitle ?? existing.signatureTitle,
-      notes: body.notes ?? body.aiSource ?? existing.notes,
+      notes:
+        body.notes !== undefined
+          ? String(body.notes)
+          : body.aiSource !== undefined
+            ? String(body.aiSource)
+            : existing.notes,
     };
 
-    const updated = await Invoice.findByIdAndUpdate(
-      existing._id,
-      { $set: update },
-      { new: true, runValidators: true }
-    );
+    let updated;
+    try {
+      updated = await Invoice.findByIdAndUpdate(
+        existing._id,
+        { $set: update },
+        { new: true, runValidators: true }
+      );
+    } catch (dupErr) {
+      if (dupErr && dupErr.code === 11000) {
+        return res.status(409).json({
+          success: false,
+          message: `Invoice number "${update.invoiceNumber}" already exists`,
+        });
+      }
+      throw dupErr;
+    }
 
     return res.status(200).json({
       success: true,

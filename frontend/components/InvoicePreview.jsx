@@ -5,6 +5,7 @@ import { useParams, useRouter } from "next/navigation";
 import { useAuth } from "@/context/AuthContext";
 import { invoicePreviewStyles } from "@/assets/dummyStyles";
 import { getNavState, setNavState } from "@/lib/navState";
+import { downloadInvoicePdf } from "@/lib/invoicePdf";
 
 const API_BASE = "http://localhost:4000";
 const PROFILE_ENDPOINT = `${API_BASE}/api/businessProfile/me`;
@@ -13,8 +14,9 @@ const INVOICE_ENDPOINT = (id) => `${API_BASE}/api/invoices/${id}`;
 function resolveImageUrl(url) {
   if (!url) return null;
   const s = String(url).trim();
-  // data URI -> return directly
-  if (s.startsWith("data:")) {
+  if (!s || s === "null" || s === "undefined") return null;
+  // data/blob URI -> return directly
+  if (s.startsWith("data:") || s.startsWith("blob:")) {
     return s;
   }
 
@@ -66,6 +68,7 @@ const defaultProfile = {
   email: "",
   address: "",
   phone: "",
+  taxId: "",
   gst: "",
   stampDataUrl: null,
   signatureDataUrl: null,
@@ -149,19 +152,31 @@ const ArrowLeftIcon = ({ className = "w-4 h-4" }) => (
     <path d="M19 12H5M12 19l-7-7 7-7" />
   </svg>
 );
+const DownloadIcon = ({ className = "w-4 h-4" }) => (
+  <svg
+    className={className}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+  >
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+    <polyline points="7 10 12 15 17 10" />
+    <line x1="12" y1="15" x2="12" y2="3" />
+  </svg>
+);
 
 /* ----------------- component ----------------- */
 export default function InvoicePreview() {
   const { id } = useParams();
   const router = useRouter();
 
-  const { getToken } = useAuth();
+  const { getToken, isSignedIn } = useAuth();
 
   // Next's router has no equivalent of react-router's `navigate(to, { state })`;
   // a freshly-created/edited invoice handed off from another page is bridged via
-  // sessionStorage, keyed by the id in the URL (read once, then falls back to a
-  // server fetch on subsequent visits).
-  const invoiceFromState = id ? getNavState(id) : null;
+  // sessionStorage, keyed by the id in the URL.
+  const [invoiceFromState] = useState(() => (id ? getNavState(id) : null));
   const [invoice, setInvoice] = useState(() =>
     invoiceFromState ? invoiceFromState : null
   );
@@ -170,10 +185,11 @@ export default function InvoicePreview() {
   );
   const [invoiceError, setInvoiceError] = useState(null);
 
-  const [profile, setProfile] = useState(
-    () => readJSON("business_profile", defaultProfile) || defaultProfile
-  );
+  const [profile, setProfile] = useState(defaultProfile);
   const [profileLoading, setProfileLoading] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [pdfError, setPdfError] = useState("");
+  const printAreaRef = useRef(null);
 
   const prevTitleRef = useRef(
     typeof document !== "undefined" ? document.title : ""
@@ -198,6 +214,7 @@ export default function InvoicePreview() {
       if (!id || invoiceFromState) return;
       setLoadingInvoice(true);
       setInvoiceError(null);
+      let loaded = false;
       try {
         const token = await obtainToken();
         const headers = { Accept: "application/json" };
@@ -209,19 +226,22 @@ export default function InvoicePreview() {
         });
         if (res.ok) {
           const json = await res.json().catch(() => null);
-          const data = json?.data ?? json ?? null;
+          const data = json?.data ?? null;
           if (mounted && data) {
             const normalized = {
               ...data,
-              id: data._id ?? data.id ?? id,
+              id: data._id ? String(data._id) : data.id ?? id,
               items: Array.isArray(data.items)
                 ? data.items
                 : data.items
                 ? [...data.items]
                 : [],
-              invoiceNumber: data.invoiceNumber ?? data.invoiceNumber ?? "",
+              invoiceNumber: data.invoiceNumber ?? "",
               currency: data.currency || "USD",
+              taxPercent: data.taxPercent ?? 0,
+              notes: data.notes ?? "",
             };
+            loaded = true;
             setInvoice(normalized);
             return;
           }
@@ -232,12 +252,14 @@ export default function InvoicePreview() {
         console.warn("Error fetching invoice:", err);
       } finally {
         if (!mounted) return;
-        const all = getStoredInvoices();
-        const found = all.find(
-          (x) => x && (x.id === id || x._id === id || x.invoiceNumber === id)
-        );
-        if (found) setInvoice(found);
-        else setInvoiceError("Invoice not found");
+        if (!loaded) {
+          const all = getStoredInvoices();
+          const found = all.find(
+            (x) => x && (x.id === id || x._id === id || x.invoiceNumber === id)
+          );
+          if (found) setInvoice(found);
+          else setInvoiceError("Invoice not found");
+        }
         setLoadingInvoice(false);
       }
     }
@@ -251,20 +273,25 @@ export default function InvoicePreview() {
   useEffect(() => {
     let mounted = true;
     async function fetchProfile() {
+      if (!isSignedIn) return;
       setProfileLoading(true);
       try {
         const token = await obtainToken();
-        const headers = { Accept: "application/json" };
-        if (token) headers["Authorization"] = `Bearer ${token}`;
+        if (!token) return;
 
-        const res = await fetch(PROFILE_ENDPOINT, { method: "GET", headers });
+        const res = await fetch(PROFILE_ENDPOINT, {
+          method: "GET",
+          headers: {
+            Accept: "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+        });
         if (!res.ok) {
           console.warn("Profile fetch returned non-ok:", res.status);
-          setProfileLoading(false);
           return;
         }
         const json = await res.json().catch(() => null);
-        const data = json?.data ?? json ?? null;
+        const data = json?.data ?? null;
         if (mounted && data && typeof data === "object") {
           const normalized = {
             businessName:
@@ -272,15 +299,17 @@ export default function InvoicePreview() {
             email: data.email ?? defaultProfile.email,
             address: data.address ?? defaultProfile.address,
             phone: data.phone ?? defaultProfile.phone,
-            gst: data.gst ?? defaultProfile.gst,
-            stampDataUrl:
-              data.stampUrl ?? data.stampDataUrl ?? defaultProfile.stampDataUrl,
-            signatureDataUrl:
-              data.signatureUrl ??
-              data.signatureDataUrl ??
-              defaultProfile.signatureDataUrl,
-            logoDataUrl:
-              data.logoUrl ?? data.logoDataUrl ?? defaultProfile.logoDataUrl,
+            taxId: data.taxId ?? data.gst ?? defaultProfile.taxId,
+            gst: data.gst ?? data.taxId ?? defaultProfile.gst,
+            stampDataUrl: resolveImageUrl(
+              data.stampUrl ?? data.stampDataUrl ?? null
+            ),
+            signatureDataUrl: resolveImageUrl(
+              data.signatureUrl ?? data.signatureDataUrl ?? null
+            ),
+            logoDataUrl: resolveImageUrl(
+              data.logoUrl ?? data.logoDataUrl ?? null
+            ),
             defaultTaxPercent: Number.isFinite(Number(data.defaultTaxPercent))
               ? Number(data.defaultTaxPercent)
               : defaultProfile.defaultTaxPercent,
@@ -294,9 +323,6 @@ export default function InvoicePreview() {
               defaultProfile.signatureTitle,
           };
           setProfile(normalized);
-          try {
-            writeJSON("business_profile", normalized);
-          } catch {}
         }
       } catch (err) {
         console.warn("Error fetching profile:", err);
@@ -305,12 +331,11 @@ export default function InvoicePreview() {
       }
     }
 
-    const stored = readJSON("business_profile", null);
-    if (!stored) fetchProfile();
+    fetchProfile();
     return () => {
       mounted = false;
     };
-  }, [obtainToken]);
+  }, [obtainToken, isSignedIn]);
 
 
   useEffect(() => {
@@ -349,6 +374,29 @@ export default function InvoicePreview() {
       document.title = prevTitle;
     }, 500);
   }, [invoice]);
+
+  const handleDownloadPdf = useCallback(async () => {
+    if (!printAreaRef.current || downloadingPdf) return;
+    setPdfError("");
+    setDownloadingPdf(true);
+    try {
+      const invoiceNumber =
+        (invoice && (invoice.invoiceNumber || invoice.id)) ||
+        `invoice-${Date.now()}`;
+      const safe = `Invoice-${String(invoiceNumber).replace(
+        /[^\w\-_.() ]/g,
+        "_"
+      )}.pdf`;
+      await downloadInvoicePdf(printAreaRef.current, safe);
+    } catch (err) {
+      console.error("PDF download failed:", err);
+      setPdfError(
+        err?.message || "Failed to generate PDF. You can also try Print."
+      );
+    } finally {
+      setDownloadingPdf(false);
+    }
+  }, [invoice, downloadingPdf]);
 
   if (!invoice && (loadingInvoice || profileLoading)) {
     return <div className="p-6">Loading…</div>;
@@ -400,7 +448,7 @@ export default function InvoicePreview() {
     0
   );
   const taxPercent = Number(
-    invoice.taxPercent ?? profile.defaultTaxPercent ?? 18
+    invoice.taxPercent ?? profile.defaultTaxPercent ?? 0
   );
   const tax = (subtotal * taxPercent) / 100;
   const total = subtotal + tax;
@@ -422,8 +470,9 @@ export default function InvoicePreview() {
   const invoiceCurrency = invoice.currency || "USD";
 
   function goToEdit() {
-    setNavState(invoice.id, invoice);
-    router.push(`/app/invoices/${invoice.id}/edit`);
+    const targetId = invoice._id ? String(invoice._id) : invoice.id;
+    setNavState(targetId, invoice);
+    router.push(`/app/invoices/${targetId}/edit`);
   }
 
   return (
@@ -447,6 +496,7 @@ export default function InvoicePreview() {
 
           <div className={invoicePreviewStyles.headerActions}>
             <button
+              type="button"
               onClick={goToEdit}
               className={invoicePreviewStyles.editInvoiceButton}
             >
@@ -454,22 +504,47 @@ export default function InvoicePreview() {
             </button>
 
             <button
+              type="button"
               onClick={handlePrint}
+              className={invoicePreviewStyles.editInvoiceButton}
+            >
+              <PrintIcon className="w-4 h-4" /> Print
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDownloadPdf}
+              disabled={downloadingPdf}
               className={invoicePreviewStyles.printButton}
             >
-              <PrintIcon className="w-4 h-4" /> Print / Save as PDF
+              <DownloadIcon className="w-4 h-4" />{" "}
+              {downloadingPdf ? "Generating PDF..." : "Download PDF"}
             </button>
           </div>
         </div>
 
+        {pdfError && (
+          <div
+            role="alert"
+            className={`mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-800 ${invoicePreviewStyles.noPrint}`}
+          >
+            {pdfError}
+          </div>
+        )}
+
         {/* Printable invoice area */}
-        <div id="print-area" className={invoicePreviewStyles.printArea}>
+        <div
+          id="print-area"
+          ref={printAreaRef}
+          className={invoicePreviewStyles.printArea}
+        >
           <div className={invoicePreviewStyles.printHeader}>
             <div className={invoicePreviewStyles.companyInfo}>
               {logo && (
                 <img
                   src={logo}
                   alt="Company Logo"
+                  crossOrigin="anonymous"
                   className={invoicePreviewStyles.logo}
                   onError={(e) => {
                     e.currentTarget.style.display = "none";
@@ -699,6 +774,7 @@ export default function InvoicePreview() {
                     <img
                       src={signature}
                       alt="Authorized Signature"
+                      crossOrigin="anonymous"
                       className={invoicePreviewStyles.signatureImage}
                       onError={(e) => {
                         e.currentTarget.style.display = "none";
@@ -732,6 +808,7 @@ export default function InvoicePreview() {
                   <img
                     src={stamp}
                     alt="Company Stamp"
+                    crossOrigin="anonymous"
                     className={invoicePreviewStyles.stampImage}
                     onError={(e) => {
                       e.currentTarget.style.display = "none";

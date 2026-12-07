@@ -1,10 +1,10 @@
 "use client";
 
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useRef } from "react";
 import { useRouter, useParams } from "next/navigation";
 import { useAuth } from "@/context/AuthContext";
 import StatusBadge from "@/components/StatusBadge";
-import { getNavState, setNavState } from "@/lib/navState";
+import { getNavState, setNavState, clearNavState } from "@/lib/navState";
 import {
   createInvoiceStyles,
   createInvoiceIconColors,
@@ -13,12 +13,14 @@ import {
 
 /* ---------- API BASE ---------- */
 const API_BASE = "http://localhost:4000";
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 
 /* ---------- storage helpers (unchanged) ---------- */
 /* ----------------- frontend-only: normalize image URLs ----------------- */
 function resolveImageUrl(url) {
   if (!url) return null;
   const s = String(url).trim();
+  if (!s || s === "null" || s === "undefined") return null;
 
   // keep data/blobs as-is
   if (s.startsWith("data:") || s.startsWith("blob:")) return s;
@@ -181,7 +183,7 @@ export default function CreateInvoice() {
   // Next's router has no equivalent of react-router's `navigate(to, { state })`;
   // any invoice object handed off from another page (AI generation, preview->edit,
   // create->preview) is bridged via sessionStorage, keyed by the id in the URL.
-  const invoiceFromState = id ? getNavState(id) : null;
+  const [invoiceFromState] = useState(() => (id ? getNavState(id) : null));
   const isEditing = Boolean(id && id !== "new");
 
   // Auth hooks
@@ -235,6 +237,9 @@ export default function CreateInvoice() {
   const [invoice, setInvoice] = useState(() => buildDefaultInvoice());
   const [items, setItems] = useState(invoice.items || []);
   const [loading, setLoading] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const taxTouchedRef = useRef(false);
+  const notesTouchedRef = useRef(false);
 
   // profile fetched from server
 
@@ -286,6 +291,18 @@ export default function CreateInvoice() {
   /* images - keep as data URLs in the invoice object */
   function handleImageUpload(file, kind = "logo") {
     if (!file) return;
+    setSaveError("");
+
+    if (!file.type || !file.type.startsWith("image/")) {
+      setSaveError("Please select a valid image file (PNG, JPG, WEBP, SVG).");
+      return;
+    }
+
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setSaveError("Image file is too large. Maximum size is 5MB.");
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = ({ target }) => {
       const dataUrl = target?.result;
@@ -295,7 +312,6 @@ export default function CreateInvoice() {
           ? {
             ...inv,
             [`${kind}DataUrl`]: dataUrl,
-            ...(kind === "logo" ? { logoDataUrl: dataUrl } : {}),
           }
           : inv
       );
@@ -314,72 +330,36 @@ export default function CreateInvoice() {
     );
   }
 
-  /* ---------- helper: check candidate invoiceNumber exists on server/local ---------- */
-  const checkInvoiceExists = useCallback(
-    async (candidate) => {
-      // Check local storage first
-      const local = getStoredInvoices();
-      if (local.some((x) => x && x.invoiceNumber === candidate)) return true;
-
-      // If we have token, ask server
-      try {
-        const token = await obtainToken();
-        const headers = { Accept: "application/json" };
-        if (token) headers["Authorization"] = `Bearer ${token}`;
-
-        const res = await fetch(
-          `${API_BASE}/api/invoices?invoiceNumber=${encodeURIComponent(
-            candidate
-          )}`,
-          { method: "GET", headers }
-        );
-        if (!res.ok) {
-          // if unauthorized or server error, treat as "not found" to avoid blocking generation;
-          // collisions will still be caught on save (server returns 409).
-          return false;
+  /* ---------- generator: request next sequential invoiceNumber from server ---------- */
+  const generateUniqueInvoiceNumber = useCallback(async () => {
+    const year = new Date().getFullYear();
+    try {
+      const token = await obtainToken();
+      if (token) {
+        const res = await fetch(`${API_BASE}/api/invoices/next-number`, {
+          method: "GET",
+          headers: {
+            Accept: "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+        });
+        if (res.ok) {
+          const json = await res.json().catch(() => null);
+          if (json?.invoiceNumber) return String(json.invoiceNumber);
         }
-        const json = await res.json().catch(() => null);
-        const data = json?.data || json || [];
-        if (Array.isArray(data) && data.length > 0) return true;
-        return false;
-      } catch {
-        // network / other error -> assume not exists (we rely on server-side check on save)
-        return false;
       }
-    },
-    [obtainToken]
-  );
-
-  /* ---------- generator: create a candidate and ensure uniqueness (tries up to N times) ---------- */
-  const generateUniqueInvoiceNumber = useCallback(
-    async (attempts = 10) => {
-      for (let i = 0; i < attempts; i++) {
-        const datePart = new Date()
-          .toISOString()
-          .slice(0, 10)
-          .replace(/-/g, "");
-        const rand = Math.floor(Math.random() * 9000) + 1000; // 4 digit
-        const candidate = `INV-${datePart}-${rand}`;
-        // quick local check first
-        const exists = await checkInvoiceExists(candidate);
-        if (!exists) return candidate;
-        // else loop to try again
-      }
-      // fallback: use uid suffix if all attempts collide (very unlikely)
-      return `INV-${new Date()
-        .toISOString()
-        .slice(0, 10)
-        .replace(/-/g, "")}-${uid().slice(0, 4)}`;
-    },
-    [checkInvoiceExists]
-  );
+    } catch {
+      /* fallback below */
+    }
+    return `INV-${year}-${String(Math.floor(1000 + Math.random() * 9000))}`;
+  }, [obtainToken]);
 
   /* ---------- fetch business profile as soon as page loads (when signed in) ---------- */
   useEffect(() => {
     let mounted = true;
 
     async function fetchBusinessProfile() {
-      if (!isSignedIn) return;
+      if (!isSignedIn || isEditing || invoiceFromState) return;
       try {
         const token = await obtainToken();
         if (!token) return;
@@ -391,12 +371,11 @@ export default function CreateInvoice() {
           },
         });
         if (!res.ok) {
-          // don't throw — just ignore profile if not accessible
           return;
         }
         const json = await res.json().catch(() => null);
-        const data = json?.data || json || null;
-        if (!data || !mounted) return;
+        const data = json?.data ?? null;
+        if (!data || typeof data !== "object" || !mounted) return;
 
         const serverProfile = {
           businessName: data.businessName ?? "",
@@ -404,7 +383,10 @@ export default function CreateInvoice() {
           address: data.address ?? "",
           phone: data.phone ?? "",
           taxId: data.taxId ?? data.gst ?? "", // Support legacy GST field
-          defaultTaxPercent: data.defaultTaxPercent ?? 0,
+          defaultTaxPercent: Number.isFinite(Number(data.defaultTaxPercent))
+            ? Number(data.defaultTaxPercent)
+            : 0,
+          notes: data.notes ?? "",
           signatureOwnerName: data.signatureOwnerName ?? "",
           signatureOwnerTitle: data.signatureOwnerTitle ?? "",
           logoUrl: data.logoUrl ?? null,
@@ -412,8 +394,7 @@ export default function CreateInvoice() {
           signatureUrl: data.signatureUrl ?? null,
         };
 
-
-        // Merge into invoice only if those invoice fields are empty/unset
+        // Merge into new invoice only if those invoice fields are empty/unset
         setInvoice((prev) => {
           if (!prev) return prev;
           const shouldOverwriteBusinessName =
@@ -427,7 +408,15 @@ export default function CreateInvoice() {
           const shouldOverwriteTaxId =
             !prev.fromTaxId || prev.fromTaxId.trim() === "";
 
-          const merged = {
+          const shouldApplyDefaultTax =
+            !taxTouchedRef.current &&
+            (prev.taxPercent === undefined || prev.taxPercent === null);
+
+          const shouldApplyDefaultNotes =
+            !notesTouchedRef.current &&
+            (!prev.notes || prev.notes.trim() === "");
+
+          return {
             ...prev,
             fromBusinessName: shouldOverwriteBusinessName
               ? serverProfile.businessName
@@ -458,13 +447,13 @@ export default function CreateInvoice() {
               prev.signatureName || serverProfile.signatureOwnerName || "",
             signatureTitle:
               prev.signatureTitle || serverProfile.signatureOwnerTitle || "",
-            taxPercent:
-              prev && prev.taxPercent !== undefined && prev.taxPercent !== null
-                ? prev.taxPercent
-                : serverProfile.defaultTaxPercent,
+            taxPercent: shouldApplyDefaultTax
+              ? serverProfile.defaultTaxPercent
+              : prev.taxPercent,
+            notes: shouldApplyDefaultNotes
+              ? serverProfile.notes
+              : prev.notes,
           };
-
-          return merged;
         });
       } catch (err) {
         console.warn("Failed to fetch business profile:", err);
@@ -476,7 +465,7 @@ export default function CreateInvoice() {
     return () => {
       mounted = false;
     };
-  }, [isSignedIn, obtainToken]);
+  }, [isSignedIn, isEditing, invoiceFromState, obtainToken]);
 
   /* ---------- load invoice when editing (server first, fallback local) ---------- */
   useEffect(() => {
@@ -487,6 +476,17 @@ export default function CreateInvoice() {
       if (invoiceFromState) {
         // merge then normalize any image URLs that may be `http://localhost:...`
         const base = { ...buildDefaultInvoice(), ...invoiceFromState };
+        base.id = base._id ? String(base._id) : base.id;
+        base.taxPercent =
+          invoiceFromState.taxPercent !== undefined &&
+          invoiceFromState.taxPercent !== null
+            ? invoiceFromState.taxPercent
+            : 0;
+        base.notes = invoiceFromState.notes ?? "";
+        taxTouchedRef.current =
+          invoiceFromState.taxPercent !== undefined &&
+          invoiceFromState.taxPercent !== null;
+        notesTouchedRef.current = Boolean(invoiceFromState.notes);
 
         base.logoDataUrl =
           resolveImageUrl(base.logoDataUrl ?? base.logoUrl ?? base.logo) ||
@@ -526,30 +526,31 @@ export default function CreateInvoice() {
           });
           if (res.ok) {
             const json = await res.json().catch(() => null);
-            const data = json?.data || json || null;
+            const data = json?.data ?? null;
             if (data && mounted) {
               const merged = { ...buildDefaultInvoice(), ...data };
-              merged.id = data._id ?? data.id ?? merged.id;
+              merged.id = data._id ? String(data._id) : data.id ?? merged.id;
               merged.invoiceNumber = data.invoiceNumber ?? merged.invoiceNumber;
+              merged.taxPercent = data.taxPercent ?? 0;
+              merged.notes = data.notes ?? "";
+              taxTouchedRef.current = true;
+              notesTouchedRef.current = true;
 
               // normalize server-returned image fields (rewrite localhost/relative -> API_BASE)
               merged.logoDataUrl =
                 resolveImageUrl(
                   data.logoDataUrl ?? data.logoUrl ?? data.logo
                 ) ||
-                merged.logoDataUrl ||
                 null;
               merged.stampDataUrl =
                 resolveImageUrl(
                   data.stampDataUrl ?? data.stampUrl ?? data.stamp
                 ) ||
-                merged.stampDataUrl ||
                 null;
               merged.signatureDataUrl =
                 resolveImageUrl(
                   data.signatureDataUrl ?? data.signatureUrl ?? data.signature
                 ) ||
-                merged.signatureDataUrl ||
                 null;
 
               setInvoice(merged);
@@ -561,38 +562,33 @@ export default function CreateInvoice() {
             }
           }
         } catch (err) {
-          // ignore and fallback
-          console.warn(
-            "Server invoice fetch failed, will fallback to local:",
-            err
-          );
+          console.warn("Server invoice fetch failed:", err);
         } finally {
-          setLoading(false);
+          if (mounted) setLoading(false);
         }
 
-        // fallback to local storage
+        // fallback to local storage only if present
         const all = getStoredInvoices();
         const found = all.find(
           (x) => x && (x.id === id || x._id === id || x.invoiceNumber === id)
         );
         if (found && mounted) {
           const fixed = { ...buildDefaultInvoice(), ...found };
+          fixed.taxPercent = found.taxPercent ?? 0;
+          fixed.notes = found.notes ?? "";
 
           fixed.logoDataUrl =
             resolveImageUrl(found.logoDataUrl ?? found.logoUrl ?? found.logo) ||
-            fixed.logoDataUrl ||
             null;
           fixed.stampDataUrl =
             resolveImageUrl(
               found.stampDataUrl ?? found.stampUrl ?? found.stamp
             ) ||
-            fixed.stampDataUrl ||
             null;
           fixed.signatureDataUrl =
             resolveImageUrl(
               found.signatureDataUrl ?? found.signatureUrl ?? found.signature
             ) ||
-            fixed.signatureDataUrl ||
             null;
 
           setInvoice(fixed);
@@ -601,27 +597,29 @@ export default function CreateInvoice() {
               ? found.items.slice()
               : buildDefaultInvoice().items
           );
+        } else if (mounted) {
+          setSaveError("Could not load invoice from server.");
         }
 
         return;
       }
 
       // Creating new (neither editing nor invoiceFromState)
-      // Build default invoice then generate unique invoiceNumber and set it
-      setInvoice((prev) => ({ ...buildDefaultInvoice(), ...prev }));
-      setItems(buildDefaultInvoice().items);
+      setInvoice((prev) => prev || buildDefaultInvoice());
+      setItems((prev) => (prev && prev.length ? prev : buildDefaultInvoice().items));
 
-      // generate unique invoice number for new invoices
+      // generate sequential invoice number for new invoices
       if (!isEditing) {
         try {
-          const candidate = await generateUniqueInvoiceNumber(10);
+          const candidate = await generateUniqueInvoiceNumber();
           if (mounted) {
             setInvoice((inv) =>
-              inv ? { ...inv, invoiceNumber: candidate } : inv
+              inv && (!inv.invoiceNumber || !inv.invoiceNumber.trim())
+                ? { ...inv, invoiceNumber: candidate }
+                : inv
             );
           }
         } catch (err) {
-          // ignore, keep empty (server will handle on save)
           console.warn("Invoice number generation failed:", err);
         }
       }
@@ -642,13 +640,49 @@ export default function CreateInvoice() {
 
   /* ---------- Save invoice to backend (POST or PUT) using auth token ---------- */
   async function handleSave() {
-    if (!invoice) return;
+    if (!invoice || loading) return;
+    setSaveError("");
+
+    const validItems = (items || []).filter(
+      (it) => it && typeof it.description === "string" && it.description.trim().length > 0
+    );
+    if (!validItems.length) {
+      setSaveError("Please add at least one invoice item with a description.");
+      return;
+    }
+
+    const isPersisted = Boolean(
+      invoice._id || (isEditing && !invoiceFromState)
+    );
+    if (
+      isPersisted &&
+      (!invoice.invoiceNumber || !String(invoice.invoiceNumber).trim())
+    ) {
+      setSaveError("Invoice number cannot be empty.");
+      return;
+    }
+
     setLoading(true);
 
     try {
-      // Build prepared object but OMIT invoiceNumber when empty so server auto-generates.
+      const token = await obtainToken();
+      if (!token) {
+        throw new Error("Please sign in to save your invoice.");
+      }
+
+      const resolvedTaxPercent =
+        invoice.taxPercent !== undefined &&
+        invoice.taxPercent !== null &&
+        invoice.taxPercent !== "" &&
+        Number.isFinite(Number(invoice.taxPercent))
+          ? Math.max(0, Math.min(100, Number(invoice.taxPercent)))
+          : 0;
+
+      const computed = computeTotals(validItems, resolvedTaxPercent);
+
+      // Build prepared object; omit invoiceNumber when empty on create so server auto-generates.
       const prepared = {
-        issueDate: invoice.issueDate || "",
+        issueDate: invoice.issueDate || new Date().toISOString().slice(0, 10),
         dueDate: invoice.dueDate || "",
         fromBusinessName: invoice.fromBusinessName || "",
         fromEmail: invoice.fromEmail || "",
@@ -656,23 +690,21 @@ export default function CreateInvoice() {
         fromPhone: invoice.fromPhone || "",
         fromTaxId: invoice.fromTaxId || invoice.fromGst || "", // Support legacy GST field
         client: invoice.client || {},
-        items: items || [],
+        items: validItems,
         currency: invoice.currency || "USD",
         status: invoice.status || "draft",
-        taxPercent: Number(invoice.taxPercent ?? 18),
-        subtotal: computeTotals(items, invoice.taxPercent).subtotal,
-        tax: computeTotals(items, invoice.taxPercent).tax,
-        total: computeTotals(items, invoice.taxPercent).total,
+        taxPercent: resolvedTaxPercent,
+        subtotal: computed.subtotal,
+        tax: computed.tax,
+        total: computed.total,
         logoDataUrl: invoice.logoDataUrl || null,
         stampDataUrl: invoice.stampDataUrl || null,
         signatureDataUrl: invoice.signatureDataUrl || null,
         signatureName: invoice.signatureName || "",
         signatureTitle: invoice.signatureTitle || "",
-        notes: invoice.notes || "",
-        localId: invoice.id,
+        notes: invoice.notes ?? "",
       };
 
-      // include invoiceNumber only if provided (we prefill for new invoices)
       if (
         invoice.invoiceNumber &&
         String(invoice.invoiceNumber).trim().length > 0
@@ -680,43 +712,42 @@ export default function CreateInvoice() {
         prepared.invoiceNumber = String(invoice.invoiceNumber).trim();
       }
 
+      const targetId = invoice._id || invoice.id;
       const endpoint =
-        isEditing && invoice.id
-          ? `${API_BASE}/api/invoices/${invoice.id}`
+        isPersisted && targetId
+          ? `${API_BASE}/api/invoices/${encodeURIComponent(targetId)}`
           : `${API_BASE}/api/invoices`;
-      const method = isEditing && invoice.id ? "PUT" : "POST";
-
-      // try to obtain auth token; if present include Authorization
-      const token = await obtainToken();
-      const headers = { "Content-Type": "application/json" };
-      if (token) headers["Authorization"] = `Bearer ${token}`;
+      const method = isPersisted && targetId ? "PUT" : "POST";
 
       const res = await fetch(endpoint, {
         method,
-        headers,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
         body: JSON.stringify(prepared),
       });
 
-      // handle conflict (409) when user supplied invoiceNumber already exists
-      if (res.status === 409) {
-        const json = await res.json().catch(() => null);
-        const message = json?.message || "Invoice number already exists.";
-        // Let the user decide — do not auto-retry; they may want to pick a different number.
-        throw new Error(message);
+      const text = await res.text().catch(() => "");
+      let json = null;
+      try {
+        json = text ? JSON.parse(text) : null;
+      } catch {
+        json = null;
       }
 
-      const json = await res.json().catch(() => null);
       if (!res.ok) {
-        const msg = json?.message || `Save failed (${res.status})`;
+        const msg =
+          json?.message || json?.detail || text || `Save failed (${res.status})`;
         throw new Error(msg);
       }
 
       const saved = json?.data || json || null;
-      const savedId = saved?._id ?? saved?.id ?? invoice.id;
+      const savedId = saved?._id ? String(saved._id) : saved?.id ?? targetId;
 
-      // Use server-provided invoiceNumber (if server generated one)
       const merged = {
         ...prepared,
+        _id: saved?._id ?? invoice._id,
         id: savedId,
         invoiceNumber:
           saved?.invoiceNumber ??
@@ -725,93 +756,51 @@ export default function CreateInvoice() {
         subtotal: saved?.subtotal ?? prepared.subtotal,
         tax: saved?.tax ?? prepared.tax,
         total: saved?.total ?? prepared.total,
+        notes: saved?.notes ?? prepared.notes,
+        taxPercent: saved?.taxPercent ?? prepared.taxPercent,
       };
 
       setInvoice((inv) => ({ ...inv, ...merged }));
-      setItems(Array.isArray(saved?.items) ? saved.items : items);
+      setItems(Array.isArray(saved?.items) ? saved.items : validItems);
 
-      // update local stored invoices (keep local fallback in sync)
-      const all = getStoredInvoices();
-      if (isEditing) {
-        const idx = all.findIndex(
-          (x) =>
-            x &&
-            (x.id === invoice.id ||
-              x._id === invoice.id ||
-              x.invoiceNumber === invoice.invoiceNumber)
-        );
-        if (idx >= 0) all[idx] = merged;
-        else all.unshift(merged);
-      } else {
-        // For newly created, use server's invoiceNumber/id if provided
-        all.unshift(merged);
-      }
-      saveStoredInvoices(all);
+      if (id) clearNavState(id);
+      if (savedId && savedId !== id) clearNavState(savedId);
 
-      alert(`Invoice ${isEditing ? "updated" : "created"} successfully.`);
       router.push("/app/invoices");
     } catch (err) {
       console.error("Failed to save invoice to server:", err);
-
-      // If it was a 409 conflict (duplicate invoice number provided by user), show message and let user fix.
-      if (
-        String(err?.message || "")
-          .toLowerCase()
-          .includes("invoice number")
-      ) {
-        alert(err.message || "Invoice number already exists. Choose another.");
-        setLoading(false);
-        return;
-      }
-
-      // fallback: save locally
-      try {
-        const all = getStoredInvoices();
-        const preparedLocal = {
-          ...invoice,
-          items,
-          subtotal: computeTotals(items, invoice.taxPercent).subtotal,
-          tax: computeTotals(items, invoice.taxPercent).tax,
-          total: computeTotals(items, invoice.taxPercent).total,
-        };
-        if (isEditing) {
-          const idx = all.findIndex(
-            (x) =>
-              x &&
-              (x.id === invoice.id ||
-                x._id === invoice.id ||
-                x.invoiceNumber === invoice.invoiceNumber)
-          );
-          if (idx >= 0) all[idx] = preparedLocal;
-          else all.unshift(preparedLocal);
-        } else {
-          all.unshift(preparedLocal);
-        }
-        saveStoredInvoices(all);
-        alert("Saved locally as fallback (server error).");
-        router.push("/app/invoices");
-      } catch (localErr) {
-        console.error("Local fallback failed:", localErr);
-        alert(err?.message || "Save failed. See console.");
-      }
+      setSaveError(err?.message || "Failed to save invoice. Please try again.");
     } finally {
       setLoading(false);
     }
   }
 
   function handlePreview() {
+    const resolvedTax =
+      invoice?.taxPercent === "" || invoice?.taxPercent === undefined || invoice?.taxPercent === null
+        ? 0
+        : Number(invoice.taxPercent) || 0;
+    const computed = computeTotals(items, resolvedTax);
     const prepared = {
       ...invoice,
       items,
-      subtotal: computeTotals(items, invoice.taxPercent).subtotal,
-      tax: computeTotals(items, invoice.taxPercent).tax,
-      total: computeTotals(items, invoice.taxPercent).total,
+      taxPercent: resolvedTax,
+      subtotal: computed.subtotal,
+      tax: computed.tax,
+      total: computed.total,
     };
     setNavState(invoice.id, prepared);
     router.push(`/app/invoices/${invoice.id}/preview`);
   }
 
-  const totals = computeTotals(items, invoice?.taxPercent ?? 18);
+  const totals = computeTotals(
+    items,
+    invoice?.taxPercent === "" ||
+      invoice?.taxPercent === undefined ||
+      invoice?.taxPercent === null
+      ? 0
+      : Number(invoice.taxPercent) || 0
+  );
 
   /* ---------- JSX (kept structure, invoiceNumber input prefills generated value) ---------- */
   return (
@@ -831,6 +820,7 @@ export default function CreateInvoice() {
 
         <div className={createInvoiceStyles.headerButtonContainer}>
           <button
+            type="button"
             onClick={handlePreview}
             className={createInvoiceStyles.previewButton}
           >
@@ -838,6 +828,7 @@ export default function CreateInvoice() {
             Preview
           </button>
           <button
+            type="button"
             onClick={handleSave}
             disabled={loading}
             className={createInvoiceStyles.saveButton}
@@ -845,12 +836,21 @@ export default function CreateInvoice() {
             <SaveIcon className="w-4 h-4" />
             {loading
               ? "Saving..."
-              : isEditing
+              : isEditing && invoice?._id
                 ? "Update Invoice"
                 : "Create Invoice"}
           </button>
         </div>
       </div>
+
+      {saveError && (
+        <div
+          role="alert"
+          className="mb-6 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-800"
+        >
+          {saveError}
+        </div>
+      )}
       {/* Invoice Header Section */}
       <div className={createInvoiceStyles.cardContainer}>
         <div className={createInvoiceStyles.cardHeaderContainer}>
@@ -1286,6 +1286,7 @@ export default function CreateInvoice() {
 
             <div className="mt-6">
               <button
+                type="button"
                 onClick={addItem}
                 className={createInvoiceStyles.addItemButton}
               >
@@ -1294,6 +1295,49 @@ export default function CreateInvoice() {
                 />{" "}
                 Add Item
               </button>
+            </div>
+          </div>
+
+          {/* Notes */}
+          <div className={createInvoiceStyles.cardContainer}>
+            <div className={createInvoiceStyles.cardHeaderContainer}>
+              <div className={createInvoiceStyles.cardIconContainer}>
+                <svg
+                  className="w-5 h-5"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                >
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <polyline points="14 2 14 8 20 8" />
+                  <line x1="16" y1="13" x2="8" y2="13" />
+                  <line x1="16" y1="17" x2="8" y2="17" />
+                </svg>
+              </div>
+              <h3 className={createInvoiceStyles.cardTitle}>
+                Notes & Payment Terms
+              </h3>
+            </div>
+
+            <div>
+              <label
+                htmlFor="invoice-notes"
+                className={createInvoiceStyles.label}
+              >
+                Notes
+              </label>
+              <textarea
+                id="invoice-notes"
+                rows={4}
+                value={invoice?.notes ?? ""}
+                onChange={(e) => {
+                  notesTouchedRef.current = true;
+                  updateInvoiceField("notes", e.target.value);
+                }}
+                placeholder="Add payment terms, bank details, thank-you note, or delivery details..."
+                className={createInvoiceStyles.textarea}
+              />
             </div>
           </div>
         </div>
@@ -1314,6 +1358,7 @@ export default function CreateInvoice() {
                     <div className={createInvoiceStyles.imagePreviewContainer}>
                       <div className={createInvoiceStyles.logoPreview}>
                         <img
+                          key={invoice.logoDataUrl}
                           src={invoice.logoDataUrl}
                           alt="logo"
                           className="object-contain w-full h-full"
@@ -1332,16 +1377,18 @@ export default function CreateInvoice() {
                           <input
                             type="file"
                             accept="image/*"
-                            onChange={(e) =>
+                            onChange={(e) => {
                               handleImageUpload(
                                 e.target.files && e.target.files[0],
                                 "logo"
-                              )
-                            }
+                              );
+                              e.target.value = "";
+                            }}
                             className="hidden"
                           />
                         </label>
                         <button
+                          type="button"
                           onClick={() => removeImage("logo")}
                           className={createInvoiceStyles.removeButton}
                         >
@@ -1370,12 +1417,13 @@ export default function CreateInvoice() {
                         <input
                           type="file"
                           accept="image/*"
-                          onChange={(e) =>
+                          onChange={(e) => {
                             handleImageUpload(
                               e.target.files && e.target.files[0],
                               "logo"
-                            )
-                          }
+                            );
+                            e.target.value = "";
+                          }}
                           className="hidden"
                         />
                       </div>
@@ -1404,13 +1452,23 @@ export default function CreateInvoice() {
                   </label>
                   <input
                     type="number"
-                    value={invoice.taxPercent ?? 18}
-                    onChange={(e) =>
+                    placeholder="0"
+                    value={
+                      invoice.taxPercent === undefined ||
+                      invoice.taxPercent === null
+                        ? ""
+                        : invoice.taxPercent
+                    }
+                    onChange={(e) => {
+                      taxTouchedRef.current = true;
+                      const raw = e.target.value;
                       updateInvoiceField(
                         "taxPercent",
-                        Number(e.target.value || 0)
-                      )
-                    }
+                        raw === ""
+                          ? ""
+                          : Math.max(0, Math.min(100, Number(raw)))
+                      );
+                    }}
                     className={createInvoiceStyles.inputCenter}
                     min="0"
                     max="100"
@@ -1452,6 +1510,7 @@ export default function CreateInvoice() {
                     <div className={createInvoiceStyles.imagePreviewContainer}>
                       <div className={createInvoiceStyles.stampPreview}>
                         <img
+                          key={invoice.stampDataUrl}
                           src={invoice.stampDataUrl}
                           alt="stamp"
                           className="object-contain w-full h-full"
@@ -1470,16 +1529,18 @@ export default function CreateInvoice() {
                           <input
                             type="file"
                             accept="image/*"
-                            onChange={(e) =>
+                            onChange={(e) => {
                               handleImageUpload(
                                 e.target.files && e.target.files[0],
                                 "stamp"
-                              )
-                            }
+                              );
+                              e.target.value = "";
+                            }}
                             className="hidden"
                           />
                         </label>
                         <button
+                          type="button"
                           onClick={() => removeImage("stamp")}
                           className={createInvoiceStyles.removeButton}
                         >
@@ -1510,12 +1571,13 @@ export default function CreateInvoice() {
                         <input
                           type="file"
                           accept="image/*"
-                          onChange={(e) =>
+                          onChange={(e) => {
                             handleImageUpload(
                               e.target.files && e.target.files[0],
                               "stamp"
-                            )
-                          }
+                            );
+                            e.target.value = "";
+                          }}
                           className="hidden"
                         />
                       </div>
@@ -1534,6 +1596,7 @@ export default function CreateInvoice() {
                     <div className={createInvoiceStyles.imagePreviewContainer}>
                       <div className={createInvoiceStyles.signaturePreview}>
                         <img
+                          key={invoice.signatureDataUrl}
                           src={invoice.signatureDataUrl}
                           alt="signature"
                           className="object-contain w-full h-full"
@@ -1552,16 +1615,18 @@ export default function CreateInvoice() {
                           <input
                             type="file"
                             accept="image/*"
-                            onChange={(e) =>
+                            onChange={(e) => {
                               handleImageUpload(
                                 e.target.files && e.target.files[0],
                                 "signature"
-                              )
-                            }
+                              );
+                              e.target.value = "";
+                            }}
                             className="hidden"
                           />
                         </label>
                         <button
+                          type="button"
                           onClick={() => removeImage("signature")}
                           className={createInvoiceStyles.removeButton}
                         >
@@ -1592,12 +1657,13 @@ export default function CreateInvoice() {
                         <input
                           type="file"
                           accept="image/*"
-                          onChange={(e) =>
+                          onChange={(e) => {
                             handleImageUpload(
                               e.target.files && e.target.files[0],
                               "signature"
-                            )
-                          }
+                            );
+                            e.target.value = "";
+                          }}
                           className="hidden"
                         />
                       </div>

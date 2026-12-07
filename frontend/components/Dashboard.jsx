@@ -106,7 +106,8 @@ const Dashboard = () => {
 
         return {
           ...inv,
-          id: inv?.invoiceNumber || inv?._id || String(inv?._id || ""),
+          id: inv?._id ? String(inv._id) : inv?.invoiceNumber || "",
+          invoiceNumber: inv?.invoiceNumber || inv?.id || "",
           client: normalizeClient(inv?.client),
           amount: amountVal,
           currency,
@@ -318,7 +319,7 @@ const Dashboard = () => {
                             <div className={dashboardStyles.clientAvatar}>{clientInitial}</div>
                             <div>
                               <div className={dashboardStyles.clientInfo}>{clientName}</div>
-                              <div className={dashboardStyles.clientSubInfo}>{inv.id}</div>
+                              <div className={dashboardStyles.clientSubInfo}>{inv.invoiceNumber || inv.id}</div>
                             </div>
                           </div>
                         </td>

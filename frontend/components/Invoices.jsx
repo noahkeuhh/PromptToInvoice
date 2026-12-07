@@ -16,6 +16,7 @@ const API_BASE = "http://localhost:4000";
 function resolveImageUrl(url) {
     if (!url) return null;
     const s = String(url).trim();
+    if (!s || s === "null" || s === "undefined") return null;
 
     // keep data/blobs as-is
     if (s.startsWith("data:") || s.startsWith("blob:")) return s;
@@ -41,7 +42,8 @@ function resolveImageUrl(url) {
 }
 
 function normalizeInvoiceFromServer(inv = {}) {
-    const id = inv.invoiceNumber || inv.id || inv._id || String(inv._id || "");
+    const routeId = inv._id ? String(inv._id) : inv.id || inv.invoiceNumber || "";
+    const displayNumber = inv.invoiceNumber || inv.id || routeId;
     const amount =
         inv.total ??
         inv.amount ??
@@ -61,7 +63,8 @@ function normalizeInvoiceFromServer(inv = {}) {
 
     return {
         ...inv,
-        id,
+        id: routeId,
+        invoiceNumber: displayNumber,
         amount,
         status,
         // normalized image fields (safe for deployed frontend)
@@ -328,11 +331,13 @@ export default function InvoicesPage() {
                 const client = normalizeClient(i.client);
                 return (
                     (client.name && client.name.toLowerCase().includes(q)) ||
+                    (client.email && client.email.toLowerCase().includes(q)) ||
+                    (i.invoiceNumber && i.invoiceNumber.toLowerCase().includes(q)) ||
                     (i.id && i.id.toLowerCase().includes(q)) ||
-                    String(i.email || "")
+                    String(i.fromEmail || i.email || "")
                         .toLowerCase()
                         .includes(q) ||
-                    String(i.company || "")
+                    String(i.fromBusinessName || i.company || "")
                         .toLowerCase()
                         .includes(q)
                 );
@@ -413,7 +418,8 @@ export default function InvoicesPage() {
     // delete invoice (backend)
     async function handleDeleteInvoice(inv) {
         if (!inv?.id) return;
-        if (!confirm(`Delete invoice ${inv.id}? This cannot be undone.`)) return;
+        const label = inv.invoiceNumber || inv.id;
+        if (!confirm(`Delete invoice ${label}? This cannot be undone.`)) return;
         try {
             const token = await obtainToken();
             if (!token) {
@@ -445,143 +451,147 @@ export default function InvoicesPage() {
         }
     }
 
-    // AI flow: call AI -> create invoice on backend (requires auth).
-    // NOTE: If the AI provider returns quota/429 (or any non-ok), this function throws
-    // an Error with a readable message — the modal will display it.
+    // AI flow: call AI -> enrich with business profile -> create invoice on backend (requires auth).
+    // NOTE: Any failure throws a readable Error so AiInvoiceModal displays it to the user.
     async function handleGenerateFromAI(rawText) {
         setAiLoading(true);
         try {
-            // Prefer server-side AI if available
-            if (API_BASE) {
-                const token = await obtainToken();
-                const aiRes = await fetch(`${API_BASE}/api/ai/generate`, {
-                    method: "POST",
-                    headers: {
-                        "Content-Type": "application/json",
-                        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                    },
-                    body: JSON.stringify({ prompt: rawText }),
-                });
-
-                const bodyText = await aiRes.text().catch(() => null);
-
-                // try parse JSON if possible
-                let bodyJson = null;
-                try {
-                    bodyJson = bodyText ? JSON.parse(bodyText) : null;
-                } catch (e) {
-                    bodyJson = null;
-                }
-
-                // if server returned an error status: surface clear message (esp. 429/quota)
-                if (!aiRes.ok) {
-                    const serverMessage =
-                        (bodyJson && (bodyJson.message || bodyJson.detail)) ||
-                        bodyText ||
-                        `AI generate failed (${aiRes.status})`;
-
-                    if (
-                        aiRes.status === 429 ||
-                        /quota|exhausted|resource_exhausted/i.test(serverMessage)
-                    ) {
-                        // explicit quota message
-                        throw new Error(`AI provider quota/exhausted: ${serverMessage}`);
-                    }
-
-                    // Other server errors
-                    throw new Error(serverMessage);
-                }
-
-                // OK - parse AI invoice
-                const aiJson =
-                    bodyJson ||
-                    (await (async () => {
-                        try {
-                            return JSON.parse(bodyText || "");
-                        } catch {
-                            return null;
-                        }
-                    })());
-
-                const aiInvoice = aiJson?.data || aiJson;
-                if (!aiInvoice) {
-                    throw new Error("AI returned no invoice data (unexpected response).");
-                }
-
-                // Now send to create invoice endpoint (backend) if we have token (requires auth)
-                const tokenForCreate = await obtainToken();
-                if (tokenForCreate) {
-                    const createRes = await fetch(`${API_BASE}/api/invoices`, {
-                        method: "POST",
-                        headers: {
-                            "Content-Type": "application/json",
-                            Authorization: `Bearer ${tokenForCreate}`,
-                        },
-                        body: JSON.stringify(aiInvoice.data),
-                    });
-
-                    if (!createRes.ok) {
-                        const errText = await createRes.text().catch(() => null);
-                        let errJson = null;
-                        try {
-                            errJson = errText ? JSON.parse(errText) : null;
-                        } catch { }
-                        const errMsg =
-                            (errJson && (errJson.message || errJson.detail)) ||
-                            errText ||
-                            `Create failed (${createRes.status})`;
-                        console.error(errMsg);
-                        return;
-                    }
-
-                    const createJson = await createRes.json().catch(() => null);
-                    const saved = normalizeInvoiceFromServer(
-                        createJson?.data || createJson
-                    );
-                    await fetchInvoices();
-                    setAiOpen(false);
-                    setNavState(saved.id, saved);
-                    router.push(`/app/invoices/${saved.id}/edit`);
-                    return;
-                } else {
-                    // no token: creation requires sign-in
-                    throw new Error(
-                        "Creating invoice requires sign-in. Please sign in to save the AI-generated invoice."
-                    );
-                }
+            const token = await obtainToken();
+            if (!token) {
+                throw new Error(
+                    "Please sign in to generate and save an invoice with AI."
+                );
             }
 
-            // If API_BASE not configured, fallback to UI-only creation (unchanged)
-            const newId = `INV-${Math.floor(Math.random() * 900000) + 1000}`;
-            const firstLine =
-                (rawText || "")
-                    .split(/\r?\n/)
-                    .map((l) => l.trim())
-                    .find(Boolean) || "";
-            const clientPlaceholder = firstLine.length
-                ? firstLine.length > 60
-                    ? firstLine.slice(0, 57) + "..."
-                    : firstLine
-                : "";
+            const aiRes = await fetch(`${API_BASE}/api/ai/generate`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({ prompt: rawText }),
+            });
 
-            const newInvoice = {
-                id: newId,
-                invoiceNumber: newId,
-                issueDate: new Date().toISOString().slice(0, 10),
-                dueDate: "",
-                client: clientPlaceholder || "",
-                items: [],
-                currency: "USD",
-                status: "Draft",
-                notes: "",
-                taxPercent: 18,
-                aiSource: rawText,
+            const bodyText = await aiRes.text().catch(() => null);
+            let bodyJson = null;
+            try {
+                bodyJson = bodyText ? JSON.parse(bodyText) : null;
+            } catch {
+                bodyJson = null;
+            }
+
+            if (!aiRes.ok) {
+                if (aiRes.status === 401) {
+                    throw new Error(
+                        (bodyJson && bodyJson.message) ||
+                            "Your session expired. Please sign in again."
+                    );
+                }
+
+                const serverMessage =
+                    (bodyJson && (bodyJson.detail || bodyJson.message)) ||
+                    bodyText ||
+                    `AI generate failed (${aiRes.status})`;
+
+                if (
+                    aiRes.status === 429 ||
+                    /quota|exhausted|resource_exhausted/i.test(serverMessage)
+                ) {
+                    throw new Error(`AI provider quota/exhausted: ${serverMessage}`);
+                }
+
+                throw new Error(serverMessage);
+            }
+
+            const aiInvoice = bodyJson?.data;
+            if (!aiInvoice || typeof aiInvoice !== "object") {
+                throw new Error("AI returned no invoice data (unexpected response).");
+            }
+
+            // Enrich with the user's business profile defaults when available
+            let profile = null;
+            try {
+                const profileRes = await fetch(`${API_BASE}/api/businessProfile/me`, {
+                    method: "GET",
+                    headers: {
+                        Authorization: `Bearer ${token}`,
+                        Accept: "application/json",
+                    },
+                });
+                if (profileRes.ok) {
+                    const profileJson = await profileRes.json().catch(() => null);
+                    profile = profileJson?.data || null;
+                }
+            } catch {
+                profile = null;
+            }
+
+            const resolvedTaxPercent =
+                aiInvoice.taxPercent !== null &&
+                aiInvoice.taxPercent !== undefined &&
+                Number.isFinite(Number(aiInvoice.taxPercent))
+                    ? Number(aiInvoice.taxPercent)
+                    : Number.isFinite(Number(profile?.defaultTaxPercent))
+                        ? Number(profile.defaultTaxPercent)
+                        : 0;
+
+            const payload = {
+                ...(aiInvoice.invoiceNumber && String(aiInvoice.invoiceNumber).trim()
+                    ? { invoiceNumber: String(aiInvoice.invoiceNumber).trim() }
+                    : {}),
+                issueDate:
+                    aiInvoice.issueDate || new Date().toISOString().slice(0, 10),
+                dueDate: aiInvoice.dueDate || "",
+                currency: aiInvoice.currency === "EUR" ? "EUR" : "USD",
+                status: "draft",
+                fromBusinessName:
+                    aiInvoice.fromBusinessName || profile?.businessName || "",
+                fromEmail: aiInvoice.fromEmail || profile?.email || "",
+                fromAddress: aiInvoice.fromAddress || profile?.address || "",
+                fromPhone: aiInvoice.fromPhone || profile?.phone || "",
+                fromTaxId: aiInvoice.fromTaxId || profile?.taxId || "",
+                client: aiInvoice.client || {},
+                items: Array.isArray(aiInvoice.items) ? aiInvoice.items : [],
+                taxPercent: resolvedTaxPercent,
+                logoDataUrl: resolveImageUrl(profile?.logoUrl) || null,
+                stampDataUrl: resolveImageUrl(profile?.stampUrl) || null,
+                signatureDataUrl: resolveImageUrl(profile?.signatureUrl) || null,
+                signatureName: profile?.signatureOwnerName || "",
+                signatureTitle: profile?.signatureOwnerTitle || "",
+                notes: aiInvoice.notes || "",
             };
 
-            setAllInvoices((prev) => [newInvoice, ...(prev || [])]);
+            const createRes = await fetch(`${API_BASE}/api/invoices`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify(payload),
+            });
+
+            const createText = await createRes.text().catch(() => null);
+            let createJson = null;
+            try {
+                createJson = createText ? JSON.parse(createText) : null;
+            } catch {
+                createJson = null;
+            }
+
+            if (!createRes.ok) {
+                const errMsg =
+                    (createJson && (createJson.message || createJson.detail)) ||
+                    createText ||
+                    `Failed to save AI invoice (${createRes.status})`;
+                throw new Error(errMsg);
+            }
+
+            const savedRaw = createJson?.data || createJson;
+            const saved = normalizeInvoiceFromServer(savedRaw);
+            await fetchInvoices();
             setAiOpen(false);
-            setNavState(newId, newInvoice);
-            router.push(`/app/invoices/${newId}/edit`);
+            setNavState(saved.id, saved);
+            router.push(`/app/invoices/${saved.id}/edit`);
         } finally {
             setAiLoading(false);
         }
@@ -947,10 +957,10 @@ export default function InvoicesPage() {
                                                 </div>
                                                 <div>
                                                     <div className={invoicesStyles.clientInfo}>
-                                                        {client.name || inv.company || inv.id}
+                                                        {client.name || inv.fromBusinessName || inv.invoiceNumber || inv.id}
                                                     </div>
                                                     <div className={invoicesStyles.clientId}>
-                                                        {inv.id}
+                                                        {inv.invoiceNumber || inv.id}
                                                     </div>
                                                     <div className={invoicesStyles.clientEmail}>
                                                         {client.email || inv.email}
